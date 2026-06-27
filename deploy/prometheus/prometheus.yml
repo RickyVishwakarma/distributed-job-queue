@@ -1,0 +1,22 @@
+# Prometheus scrape configuration for the local stack.
+#
+# The API is a single service scraped by name. Workers are scaled replicas, so
+# they are discovered via the compose network's DNS: an A-record lookup of the
+# service name "worker" returns every replica's IP, and each is scraped on its
+# metrics port. This means `docker compose up --scale worker=N` is picked up
+# automatically without editing this file.
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ["api:8080"]
+
+  - job_name: workers
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 9100

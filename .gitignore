@@ -1,0 +1,18 @@
+# Binaries
+/bin/
+*.exe
+app
+
+# Env / secrets
+.env
+.env.local
+
+# Go
+*.test
+*.out
+coverage.*
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

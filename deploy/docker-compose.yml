@@ -1,0 +1,126 @@
+# Local, single-command deployment of the full system:
+#   docker compose -f deploy/docker-compose.yml up --build
+#
+# Brings up Postgres, Redis, the API server, and a pool of workers. The worker
+# service is scaled to demonstrate horizontal scaling (`--scale worker=N`).
+
+name: distributed-job-queue
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: jobq
+      POSTGRES_PASSWORD: jobq
+      POSTGRES_DB: jobq
+    # Not published to the host by default to avoid clashing with a local
+    # Postgres. Reachable as `postgres:5432` on the compose network. Uncomment
+    # to expose for debugging:
+    # ports:
+    #   - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jobq"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    # Internal-only by default (reachable as `redis:6379`). Uncomment to expose:
+    # ports:
+    #   - "6380:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: ..
+      dockerfile: build/Dockerfile
+      args:
+        SERVICE: api
+    environment:
+      ENV: production
+      HTTP_ADDR: ":8080"
+      POSTGRES_DSN: "postgres://jobq:jobq@postgres:5432/jobq?sslmode=disable"
+      REDIS_ADDR: "redis:6379"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4318"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ..
+      dockerfile: build/Dockerfile
+      args:
+        SERVICE: worker
+    environment:
+      ENV: production
+      POSTGRES_DSN: "postgres://jobq:jobq@postgres:5432/jobq?sslmode=disable"
+      REDIS_ADDR: "redis:6379"
+      WORKER_QUEUES: "default"
+      WORKER_CONCURRENCY: "5"
+      METRICS_ADDR: ":9100"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4318"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Scale horizontally:  docker compose up --scale worker=3
+    deploy:
+      replicas: 2
+    restart: unless-stopped
+
+  # --- Observability stack ---
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true" # accept OTLP on 4317/4318
+    ports:
+      - "16686:16686" # Jaeger UI
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090" # Prometheus UI
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      # Anonymous admin access so the dashboard opens with no login prompt.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3001:3000" # Grafana UI (host 3001 to avoid clashing with local :3000 apps)
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
