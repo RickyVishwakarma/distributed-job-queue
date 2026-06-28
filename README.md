@@ -1,174 +1,179 @@
-# Distributed Job Queue
+# distributed-job-queue
 
-A horizontally-scalable, fault-tolerant job queue written in Go. Postgres is the
-durable source of truth; Redis is a fast, priority-aware broker with reliable
-(at-least-once) delivery. Workers connect directly to both, lease jobs under a
-time-bounded lock, and a crashed worker's in-flight jobs are automatically
-returned to the queue.
+A background job queue for Go services. You hand it work over HTTP, a pool of
+workers picks the work up and runs it, and the queue deals with the parts that
+are tedious to get right by hand: priorities, delays, retries with backoff,
+dead-lettering, and recovering jobs when a worker dies mid-execution.
 
-> **Project status.** This repository is being built in vertical slices. The
-> current slice delivers a **working end-to-end core** — submit → queue → execute
-> → retry/backoff → dead-letter, with worker registration, heartbeats, failure
-> detection, graceful shutdown, and a clean hexagonal architecture. The
-> [roadmap](#roadmap) lists what is intentionally not yet implemented (gRPC,
-> auth, Prometheus/OTel, K8s/Helm, the React dashboard). Nothing in this slice is
-> stubbed: every feature listed under [What works today](#what-works-today) is
-> real and tested.
+Postgres is the system of record — every job and every execution attempt is a
+row you can query. Redis sits in front of it as the actual queue, ordered by
+priority. Workers connect to both directly. The whole stack, including metrics
+and tracing, comes up with a single `docker compose up`.
 
-## Architecture
+## Why this exists
+
+Almost any real service eventually needs to do work outside the request it came
+in on: send the welcome email, transcode the upload, reconcile the payment, call
+some slow partner API. You don't want the user waiting on that, and you don't
+want it silently lost if a process restarts. A job queue is the usual answer, and
+this is a self-contained one that doesn't hide the interesting bits behind a SaaS.
+
+It's also a fair bit of distributed-systems surface area in one place — at-least-once
+delivery, leases, backoff, leader-less recovery — which is most of why I built it.
+
+## How it works
 
 ```
-                 ┌──────────────┐         ┌──────────────┐
-   HTTP clients ─▶  API server  │         │   Worker(s)  │  (scale to N)
-                 │   (Gin)      │         │  consumer    │
-                 └──────┬───────┘         │  pool        │
-                        │                 └──────┬───────┘
-            submit/cancel│  lease/ack/promote/reap│
-                        ▼                         ▼
-                 ┌───────────────────────────────────────┐
-                 │  Redis  — ready / delayed / processing │  (priority ZSETs)
-                 └───────────────────────────────────────┘
-                        ▲  source of truth (jobs/workers/  ▲
-                        │   executions)                    │
-                 ┌──────┴───────────────────────────────── ┴┐
-                 │             PostgreSQL                    │
-                 └───────────────────────────────────────────┘
+  clients ──HTTP──▶  API  ──┐
+                            ├──▶  Redis  (priority queue: ready / delayed / processing)
+  workers ◀──lease──────────┘
+     │                         ▲
+     └────────── Postgres ─────┘   (jobs, workers, execution history — the source of truth)
 ```
 
-Layering follows the **hexagonal / clean architecture** pattern. Dependencies
-point inward only:
+A job is submitted to the API, written to Postgres, and its id is pushed onto a
+Redis sorted set. Workers lease the highest-priority job, load it from Postgres,
+run the matching handler, and report the result back.
 
-| Layer | Package | Responsibility |
-|-------|---------|----------------|
-| Domain | `internal/domain` | Entities, the job state machine, retry policy, and the **ports** (interfaces) — zero external dependencies |
-| Application | `internal/app` | Use cases: job lifecycle and worker registry orchestration |
-| Infrastructure | `internal/infra` | Adapters implementing the ports: Postgres repositories, the Redis reliable queue, config |
-| Transport | `internal/transport/http` | Gin handlers, DTOs, request logging, health probes |
-| Runtime | `internal/worker` | The worker consumer pool, maintenance loops, handler registry |
+The queue is built from three Redis sorted sets per logical queue:
 
-The interfaces live with their *consumer* (the domain), not their implementer,
-so the application layer never imports Postgres or Redis. See
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the deep dive.
+- **ready** — jobs available to run, scored so higher priority comes out first and
+  ties break FIFO,
+- **delayed** — jobs waiting for a future time (scheduled jobs, and retries that
+  are backing off),
+- **processing** — jobs currently leased to a worker, scored by a lease deadline.
 
-## What works today
+Leasing is a single Lua script that pops from `ready` and adds to `processing`
+atomically, so a job can't fall between the two. When a worker finishes it
+removes the job from `processing`. If a worker crashes it never does that, and
+once the lease deadline passes another worker returns the job to circulation and
+runs it through the normal failure path — so it retries with backoff, and
+eventually dead-letters if it keeps dying. Delivery is therefore at-least-once,
+and handlers are expected to be idempotent. (That's the standard trade-off;
+exactly-once isn't possible without cooperation from whatever the job touches.)
 
-- **Job submission** with JSON payloads
-- **Priority queues** (0–9; higher dequeued first, FIFO within a band)
-- **Delayed & scheduled jobs** via a delayed set + promoter loop
-- **Retries with capped exponential backoff + full jitter**
-- **Dead Letter Queue** when retries are exhausted
-- **Reliable delivery**: leased jobs sit in a `processing` set; expired leases
-  are reaped back to `ready` — so a **crashed worker loses no work**
-- **Worker registration, heartbeats, and stale-worker reaping**
-- **Job cancellation** and **per-job timeouts**
-- **Queue statistics** (`ready` / `delayed` / `processing` depths)
-- **Graceful shutdown** of both binaries (HTTP drain; worker job drain)
-- **Persistence** of jobs, workers, and an append-only execution history
-- **Concurrency-safe migrations** (advisory-locked, embedded, dependency-free)
-- **Health/readiness probes** for Kubernetes
-- **Structured JSON logging** (zap)
-- **Observability**: Prometheus metrics on every service, OpenTelemetry tracing
-  (→ Jaeger), and a pre-provisioned Grafana dashboard
+Retries use exponential backoff with full jitter, capped, so a batch of
+simultaneous failures doesn't synchronize into a retry stampede.
 
-## Quick start
+There's more detail, and the reasoning behind the structure, in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Running it
 
 ```bash
-# from the repository root
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-This starts Postgres, Redis, the API (on `:8080`), and two workers.
+That starts Postgres, Redis, the API on `:8080`, two workers, and a small
+monitoring stack (Prometheus, Grafana, Jaeger).
 
-### Try it
+Submit a few jobs (examples use `curl`; on Windows PowerShell use
+`Invoke-RestMethod`):
 
 ```bash
-# Submit a job
+# runs immediately
 curl -s localhost:8080/v1/jobs -X POST -H 'content-type: application/json' \
-  -d '{"type":"echo","payload":{"hello":"world"},"priority":5}' | jq
+  -d '{"type":"echo","payload":{"hello":"world"},"priority":5}'
 
-# A delayed job (runs in 10s)
+# runs in 30 seconds
 curl -s localhost:8080/v1/jobs -X POST -H 'content-type: application/json' \
-  -d '{"type":"sleep","payload":{"ms":2000},"delaySeconds":10}' | jq
+  -d '{"type":"sleep","payload":{"ms":2000},"delaySeconds":30}'
 
-# A job that always fails -> watch it retry then dead-letter
+# fails every time -> retries, then dead-letters
 curl -s localhost:8080/v1/jobs -X POST -H 'content-type: application/json' \
-  -d '{"type":"fail","maxRetries":3}' | jq
+  -d '{"type":"fail","maxRetries":3}'
 
-# Inspect
-curl -s localhost:8080/v1/jobs/<id> | jq
-curl -s 'localhost:8080/v1/jobs?state=dead_letter' | jq
-curl -s localhost:8080/v1/queues | jq
-curl -s localhost:8080/v1/workers | jq
-curl -s localhost:8080/readyz | jq
+curl -s localhost:8080/v1/jobs/<id>
+curl -s 'localhost:8080/v1/jobs?state=dead_letter'
+curl -s localhost:8080/v1/queues
 ```
 
-Built-in demo handlers: `echo`, `sleep` (`payload.ms`), `fail` (always), `flaky`
-(~50%). Replace them with your own in `internal/worker/handlers.go`.
+The bundled handlers (`echo`, `sleep`, `fail`, `flaky`) exist so the thing does
+something out of the box. Real handlers go in
+[internal/worker/handlers.go](internal/worker/handlers.go).
+
+Scale workers with `docker compose ... up --scale worker=4`; Prometheus picks up
+the new replicas on its own.
+
+## Dashboards
+
+| | |
+|--|--|
+| Grafana (queue overview) | http://localhost:3001 |
+| Prometheus | http://localhost:9090 |
+| Jaeger (traces) | http://localhost:16686 |
+
+The Grafana dashboard is provisioned automatically and shows throughput, queue
+depth, job latency percentiles, success/failure rates and HTTP traffic. Jaeger
+shows each request and job execution as a span.
 
 ## API
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/v1/jobs` | Submit a job |
-| `GET` | `/v1/jobs` | List jobs (`?state=&queue=&limit=&offset=`) |
-| `GET` | `/v1/jobs/:id` | Get a job |
-| `DELETE` | `/v1/jobs/:id` | Cancel a job |
-| `POST` | `/v1/workers/register` | Register a worker |
-| `GET` | `/v1/workers` | List workers |
-| `GET` | `/v1/queues` | Queue depth statistics |
-| `GET` | `/healthz` | Liveness probe |
-| `GET` | `/readyz` | Readiness probe (pings Postgres + Redis) |
-
-## Observability
-
-`docker compose up` also starts a full monitoring stack. Open these in a browser:
-
-| URL | What |
-|-----|------|
-| http://localhost:3001 | **Grafana** — the *Job Queue Overview* dashboard (workers, throughput, queue depth, job latency p50/p95, HTTP rate). No login required. |
-| http://localhost:9090 | **Prometheus** — raw metrics & queries. Try `jobq_jobs_finished_total`. |
-| http://localhost:16686 | **Jaeger** — distributed traces. Pick service `api` or `worker` to see request → job-execution spans. |
-| http://localhost:8080/metrics | The API's raw Prometheus exposition. |
-
-Each service exposes Prometheus metrics (API on `:8080/metrics`, every worker on
-`:9100/metrics`), and Prometheus auto-discovers worker replicas via compose DNS —
-so `--scale worker=N` is picked up with no config change. Traces are exported
-over OTLP/HTTP to Jaeger; set `OTEL_EXPORTER_OTLP_ENDPOINT=` empty to disable.
+```
+POST   /v1/jobs            submit a job
+GET    /v1/jobs            list jobs (?state= &queue= &limit= &offset=)
+GET    /v1/jobs/{id}       fetch one job
+DELETE /v1/jobs/{id}       cancel a job
+POST   /v1/workers/register
+GET    /v1/workers
+GET    /v1/queues          queue depth stats
+GET    /healthz            liveness
+GET    /readyz             readiness (checks Postgres + Redis)
+GET    /metrics            Prometheus exposition
+```
 
 ## Configuration
 
-All via environment variables (see [.env.example](.env.example)); every value
-has a development default. Key ones: `POSTGRES_DSN`, `REDIS_ADDR`,
-`WORKER_QUEUES`, `WORKER_CONCURRENCY`, `LEASE_TTL`, `HEARTBEAT_INTERVAL`.
+Everything is read from the environment at startup; see
+[.env.example](.env.example). The defaults work for local development. The ones
+worth knowing:
 
-## Development
+| Variable | Default | |
+|--|--|--|
+| `POSTGRES_DSN` | `postgres://jobq:jobq@localhost:5432/jobq?sslmode=disable` | |
+| `REDIS_ADDR` | `localhost:6379` | |
+| `WORKER_QUEUES` | `default` | comma-separated |
+| `WORKER_CONCURRENCY` | `5` | jobs in flight per worker |
+| `LEASE_TTL` | `30s` | should exceed your longest job |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | _(empty)_ | tracing off when unset |
 
-```bash
-make tidy      # resolve dependencies
-make test      # unit tests (race detector on)
-make vet       # static analysis
-make up        # full system via docker compose
-make scale N=4 # scale workers to 4
+## Layout
+
+```
+cmd/                 api and worker entrypoints
+internal/
+  domain/            entities, the job state machine, retry policy, interfaces
+  app/               use cases (job lifecycle, worker registry)
+  infra/             postgres, redis, metrics, tracing, config
+  transport/http/    gin handlers
+  worker/            worker runtime and handlers
+pkg/logger/          zap setup
+deploy/              docker-compose + prometheus/grafana config
 ```
 
-Tests cover the pure logic with no external dependencies: the retry/backoff
-policy, the job state machine, the Redis score-ordering invariant, and the full
-job lifecycle (submit → run → complete, and retry → backoff → dead-letter) via
-in-memory fakes of every port.
+The dependency direction only ever points inward toward `domain`, which has no
+imports outside the standard library and a uuid helper. That's what keeps the
+business logic testable without a database or a broker.
 
-## Roadmap
+## Tests
 
-Planned subsequent slices, each building on the same architecture:
+```bash
+go test ./...
+```
 
-- **gRPC** worker transport alongside REST
-- **Scheduler service**: cron jobs, fair scheduling, dependency scheduling
-- **Leader election** (Redis) so maintenance loops run as a singleton
-- **Auth & RBAC**: API keys, login, per-route authorization, rate limiting
-- **Audit logging** table and middleware
-- **React + TypeScript dashboard**
-- **Kubernetes manifests + Helm chart**, GitHub Actions CI/CD
-- **Load, benchmark, and recovery test suites**
+The unit tests cover the parts where the logic is subtle and easy to get wrong:
+the backoff math, the state-machine transitions, the Redis score ordering, and
+the full submit → run → retry → dead-letter lifecycle (against in-memory fakes,
+no Docker needed).
+
+## Status
+
+The core and its observability are done and run end to end. Still on the list:
+gRPC for worker traffic, a cron/scheduler service, Redis leader election so the
+maintenance loops run once rather than per-worker, auth + rate limiting, an audit
+log, and a web UI beyond Grafana. The layering is set up so these slot in without
+reworking what's there.
 
 ## License
 
-MIT.
+MIT
