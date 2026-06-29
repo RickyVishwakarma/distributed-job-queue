@@ -64,8 +64,13 @@ There's more detail, and the reasoning behind the structure, in
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-That starts Postgres, Redis, the API on `:8080`, two workers, and a small
-monitoring stack (Prometheus, Grafana, Jaeger).
+That starts Postgres, Redis, the API on `:8080`, two workers, a web dashboard,
+and a small monitoring stack (Prometheus, Grafana, Jaeger).
+
+Then open the dashboard at **http://localhost:8081** — submit jobs from a form
+and watch them move through the queue in real time, see the worker pool, queue
+depth and recent failures. It's the easiest way to get a feel for what the
+system does without touching the API directly.
 
 Submit a few jobs (examples use `curl`; on Windows PowerShell use
 `Invoke-RestMethod`):
@@ -95,17 +100,18 @@ something out of the box. Real handlers go in
 Scale workers with `docker compose ... up --scale worker=4`; Prometheus picks up
 the new replicas on its own.
 
-## Dashboards
+## UIs
 
-| | |
-|--|--|
-| Grafana (queue overview) | http://localhost:3001 |
-| Prometheus | http://localhost:9090 |
-| Jaeger (traces) | http://localhost:16686 |
+| | | |
+|--|--|--|
+| Dashboard | http://localhost:8081 | submit jobs, live job/worker/queue view |
+| Grafana | http://localhost:3001 | metrics: throughput, latency, depth, error rate |
+| Prometheus | http://localhost:9090 | raw metrics and queries |
+| Jaeger | http://localhost:16686 | per-request and per-job traces |
 
-The Grafana dashboard is provisioned automatically and shows throughput, queue
-depth, job latency percentiles, success/failure rates and HTTP traffic. Jaeger
-shows each request and job execution as a span.
+The dashboard (`web/`, React + Vite + Tailwind) is the app UI. Grafana is for
+metrics over time and is provisioned automatically; Jaeger shows each request and
+job execution as a span.
 
 ## API
 
@@ -148,6 +154,7 @@ internal/
   transport/http/    gin handlers
   worker/            worker runtime and handlers
 pkg/logger/          zap setup
+web/                 dashboard (React + Vite + Tailwind, served by nginx)
 deploy/              docker-compose + prometheus/grafana config
 ```
 
@@ -168,10 +175,10 @@ no Docker needed).
 
 ## Status
 
-The core and its observability are done and run end to end. Still on the list:
-gRPC for worker traffic, a cron/scheduler service, Redis leader election so the
-maintenance loops run once rather than per-worker, auth + rate limiting, an audit
-log, and a web UI beyond Grafana. The layering is set up so these slot in without
+The core, the dashboard, and the observability stack are done and run end to end.
+Still on the list: gRPC for worker traffic, a cron/scheduler service, Redis leader
+election so the maintenance loops run once rather than per-worker, and auth +
+rate limiting + an audit log. The layering is set up so these slot in without
 reworking what's there.
 
 ## License

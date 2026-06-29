@@ -88,13 +88,7 @@ func (e *Engine) handlerFor(jobType string) (Handler, bool) {
 // deregisters the worker. Any jobs still running after the drain timeout keep
 // their lease until it expires, at which point another worker reaps them.
 func (e *Engine) Run(ctx context.Context) error {
-	w := &domain.Worker{
-		ID:          e.cfg.WorkerID,
-		Hostname:    e.cfg.Hostname,
-		Queues:      e.cfg.Queues,
-		Concurrency: e.cfg.Concurrency,
-	}
-	if err := e.workers.Register(ctx, w); err != nil {
+	if err := e.workers.Register(ctx, e.selfWorker()); err != nil {
 		return fmt.Errorf("register worker: %w", err)
 	}
 
@@ -256,7 +250,21 @@ func (e *Engine) ack(ctx context.Context, item *domain.QueueItem) {
 	}
 }
 
-// heartbeatLoop refreshes the worker's liveness on a fixed interval.
+// selfWorker builds this engine's registry record from its config.
+func (e *Engine) selfWorker() *domain.Worker {
+	return &domain.Worker{
+		ID:          e.cfg.WorkerID,
+		Hostname:    e.cfg.Hostname,
+		Queues:      e.cfg.Queues,
+		Concurrency: e.cfg.Concurrency,
+	}
+}
+
+// heartbeatLoop refreshes the worker's liveness on a fixed interval. If the
+// registry row is gone — e.g. the worker was paused long enough to be reaped as
+// stale, which can happen when the host suspends — it re-registers itself rather
+// than failing forever. This makes the registry self-healing: a worker that is
+// actually alive always finds its way back into it.
 func (e *Engine) heartbeatLoop(ctx context.Context) {
 	t := time.NewTicker(e.cfg.HeartbeatInterval)
 	defer t.Stop()
@@ -265,7 +273,15 @@ func (e *Engine) heartbeatLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := e.workers.Heartbeat(context.WithoutCancel(ctx), e.cfg.WorkerID); err != nil {
+			hbCtx := context.WithoutCancel(ctx)
+			err := e.workers.Heartbeat(hbCtx, e.cfg.WorkerID)
+			if errors.Is(err, domain.ErrWorkerNotFound) {
+				if rerr := e.workers.Register(hbCtx, e.selfWorker()); rerr != nil {
+					e.log.Warn("re-register after stale reap failed", zap.Error(rerr))
+				} else {
+					e.log.Info("re-registered after stale reap")
+				}
+			} else if err != nil {
 				e.log.Warn("heartbeat failed", zap.Error(err))
 			}
 		}

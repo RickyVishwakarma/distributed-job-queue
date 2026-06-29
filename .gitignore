@@ -12,6 +12,11 @@ app
 *.out
 coverage.*
 
+# Node / web build
+node_modules/
+web/dist/
+web/.vite/
+
 # Editors / OS
 .idea/
 .vscode/

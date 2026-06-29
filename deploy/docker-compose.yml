@@ -85,6 +85,18 @@ services:
       replicas: 2
     restart: unless-stopped
 
+  # --- Web dashboard ---
+
+  dashboard:
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+    ports:
+      - "8081:80" # open http://localhost:8081
+    depends_on:
+      - api
+    restart: unless-stopped
+
   # --- Observability stack ---
 
   jaeger:
